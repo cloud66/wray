@@ -34,6 +34,7 @@ type FayeClient struct {
 	transport     Transport
 	clientId      string
 	schedular     Schedular
+	publishExt    map[string]interface{}
 }
 
 type Subscription struct {
@@ -127,11 +128,20 @@ func (self *FayeClient) Listen() {
 	}
 }
 
+// SetPublishExt sets the ext attached to every publish; nil or empty stops attaching one.
+func (self *FayeClient) SetPublishExt(ext map[string]interface{}) {
+	self.publishExt = ext
+}
+
 func (self *FayeClient) Publish(channel string, data map[string]interface{}) {
 	if self.state != CONNECTED {
 		self.handshake()
 	}
 	publishParams := map[string]interface{}{"channel": channel, "data": data, "clientId": self.clientId}
+	// omitted when unset so messages stay identical to what older callers sent
+	if len(self.publishExt) > 0 {
+		publishParams["ext"] = self.publishExt
+	}
 	self.transport.send(publishParams)
 }
 

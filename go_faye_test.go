@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	. "github.com/smartystreets/goconvey/convey"
+	"sync"
 	"testing"
 	"time"
 )
@@ -103,14 +104,7 @@ func TestPerformHandshake(t *testing.T) {
 	Convey("unsuccessful handshake with server", t, func() {
 		var fayeClient FayeClient
 		var fakeHttpTransport *FakeHttpTransport
-		var handshakeParams map[string]interface{}
 		var response Response
-		Given(func() {
-			handshakeParams = map[string]interface{}{"channel": "/meta/handshake",
-				"version":                  "1.0",
-				"supportedConnectionTypes": []string{"long-polling"}}
-		})
-
 		Given(func() {
 			response = Response{id: "1", channel: "/meta/handshake", successful: false, clientId: "client4", supportedConnectionTypes: []string{"long-polling"}}
 		})
@@ -135,14 +129,7 @@ func TestPerformHandshake(t *testing.T) {
 	Convey("when server does not support available transports", t, func() {
 		var fayeClient FayeClient
 		var fakeHttpTransport *FakeHttpTransport
-		var handshakeParams map[string]interface{}
 		var response Response
-		Given(func() {
-			handshakeParams = map[string]interface{}{"channel": "/meta/handshake",
-				"version":                  "1.0",
-				"supportedConnectionTypes": []string{"long-polling"}}
-		})
-
 		Given(func() {
 			response = Response{id: "1", channel: "/meta/handshake", successful: true, clientId: "client4", supportedConnectionTypes: []string{"web-socket"}}
 		})
@@ -161,17 +148,19 @@ func TestHandleResponse(t *testing.T) {
 		var response Response
 		var messages []Message
 		var subscriptions []Subscription
-		var firstParams map[string]interface{}
-		var secondParams map[string]interface{}
+		var firstParams string
+		var secondParams string
 		var firstMessages []Message
 		var secondMessages []Message
+		// two callbacks append to secondMessages concurrently, so unguarded appends can lose a message
+		var mu sync.Mutex
 		Given(func() {
-			subscriptions = []Subscription{Subscription{"/foo/bar", func(message Message) { firstMessages = append(firstMessages, message) }},
-				Subscription{"/foo/*", func(message Message) { secondMessages = append(secondMessages, message) }},
+			subscriptions = []Subscription{Subscription{"/foo/bar", func(message Message) { mu.Lock(); defer mu.Unlock(); firstMessages = append(firstMessages, message) }},
+				Subscription{"/foo/*", func(message Message) { mu.Lock(); defer mu.Unlock(); secondMessages = append(secondMessages, message) }},
 			}
 		})
-		Given(func() { firstParams = map[string]interface{}{"foo": "bar"} })
-		Given(func() { secondParams = map[string]interface{}{"baz": "qux"} })
+		Given(func() { firstParams = "foo=bar" })
+		Given(func() { secondParams = "baz=qux" })
 		Given(func() { fayeClient = BuildFayeClient().WithSubscriptions(subscriptions).Client() })
 		Given(func() {
 			messages = []Message{Message{Channel: "/foo/bar", Id: "1", Data: firstParams},
@@ -182,10 +171,15 @@ func TestHandleResponse(t *testing.T) {
 		//need a very short sleep in here to allow the go routines to complete
 		//as all they are doing is assigning a variable 10 milliseconds shoule be more than enough
 		Wait(10 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
 		Then(func() { So(firstMessages[0].Data, ShouldResemble, firstParams) })
 		Then(func() { So(len(secondMessages), ShouldEqual, 2) })
-		Then(func() { So(secondMessages[0].Data, ShouldResemble, firstParams) })
-		Then(func() { So(secondMessages[1].Data, ShouldResemble, secondParams) })
+		// callbacks run in separate goroutines so arrival order is not guaranteed
+		Then(func() {
+			So([]string{secondMessages[0].Data, secondMessages[1].Data}, ShouldContain, firstParams)
+			So([]string{secondMessages[0].Data, secondMessages[1].Data}, ShouldContain, secondParams)
+		})
 	})
 }
 
@@ -206,6 +200,67 @@ func TestPublish(t *testing.T) {
 		Then(func() {
 			So(fakeHttpTransport.sentParams, ShouldResemble, map[string]interface{}{"channel": "/foo", "data": data, "clientId": fayeClient.clientId})
 		})
+		Then(func() { So(fakeHttpTransport.sentParams, ShouldNotContainKey, "ext") })
+	})
+}
 
+func TestPublishExt(t *testing.T) {
+	var fakeHttpTransport *FakeHttpTransport
+	var fayeClient FayeClient
+	var data map[string]interface{}
+	var ext map[string]interface{}
+
+	// transport and fixtures only; each case builds its own client
+	setup := func() {
+		response := Response{id: "1", channel: "/meta/handshake", successful: true, clientId: "client4", supportedConnectionTypes: []string{"long-polling"}}
+		fakeHttpTransport = &FakeHttpTransport{usable: true, response: response}
+		registeredTransports = []Transport{fakeHttpTransport}
+		data = map[string]interface{}{"hello": "world"}
+		ext = map[string]interface{}{"password": "s3cret"}
+	}
+
+	Convey("publish with an ext set", t, func() {
+		Given(setup)
+		Given(func() { fayeClient = BuildFayeClient().WithTransport(fakeHttpTransport).Connected().Client() })
+		Given(func() { fayeClient.SetPublishExt(ext) })
+		When(func() { fayeClient.Publish("/foo", data) })
+		Then(func() {
+			So(fakeHttpTransport.sentParams, ShouldResemble, map[string]interface{}{"channel": "/foo", "data": data, "clientId": fayeClient.clientId, "ext": ext})
+		})
+	})
+
+	Convey("publish after the ext was cleared with nil", t, func() {
+		Given(setup)
+		Given(func() { fayeClient = BuildFayeClient().WithTransport(fakeHttpTransport).Connected().Client() })
+		Given(func() { fayeClient.SetPublishExt(ext) })
+		Given(func() { fayeClient.SetPublishExt(nil) })
+		When(func() { fayeClient.Publish("/foo", data) })
+		Then(func() { So(fakeHttpTransport.sentParams, ShouldNotContainKey, "ext") })
+	})
+
+	Convey("publish with an empty ext set", t, func() {
+		Given(setup)
+		Given(func() { fayeClient = BuildFayeClient().WithTransport(fakeHttpTransport).Connected().Client() })
+		Given(func() { fayeClient.SetPublishExt(map[string]interface{}{}) })
+		When(func() { fayeClient.Publish("/foo", data) })
+		Then(func() { So(fakeHttpTransport.sentParams, ShouldNotContainKey, "ext") })
+	})
+
+	Convey("handshake with an ext set carries no ext", t, func() {
+		Given(setup)
+		Given(func() { fayeClient = BuildFayeClient().Client() })
+		Given(func() { fayeClient.SetPublishExt(ext) })
+		When(func() { fayeClient.handshake() })
+		Then(func() { So(fakeHttpTransport.sentParams["channel"], ShouldEqual, "/meta/handshake") })
+		Then(func() { So(fakeHttpTransport.sentParams, ShouldNotContainKey, "ext") })
+	})
+
+	Convey("subscribe with an ext set carries no ext", t, func() {
+		Given(setup)
+		Given(func() { fayeClient = BuildFayeClient().Client() })
+		Given(func() { fayeClient.SetPublishExt(ext) })
+		When(func() { fayeClient.Subscribe("/foo/*", false, func(message Message) {}) })
+		Then(func() { So(fakeHttpTransport.sentParams["channel"], ShouldEqual, "/meta/subscribe") })
+		Then(func() { So(fakeHttpTransport.sentParams, ShouldNotContainKey, "ext") })
 	})
 }
