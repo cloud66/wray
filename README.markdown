@@ -56,6 +56,9 @@ func main() {
   //create a new client
   client := wray.NewFayeClient("http://localhost:5000/faye")
 
+  //only needed for servers that require an ext (e.g. a password) on every publish
+  client.SetPublishExt(map[string]interface{}{"password": "secret"})
+
   params := map[string]interface{}{"hello": "from golang"}
 
   //send message to server
